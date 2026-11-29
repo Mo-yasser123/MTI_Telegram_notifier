@@ -1,4 +1,3 @@
-
 """
 MTI E-Learning Notifier
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -412,6 +411,7 @@ def fetch_grades(
     session: requests.Session,
     dashboard_html: str,
     sent_ids: list[str],
+    dry_run: bool = False,
 ) -> list[dict[str, str]]:
     """Return courses with newly published midterm or final grades immediately."""
     soup    = BeautifulSoup(dashboard_html, "html.parser")
@@ -472,8 +472,9 @@ def fetch_grades(
                         "exam_type": exam_type,
                     })
                     sent_set.add(gid)
-        except Exception:
+        except Exception as exc:
             log.warning("Could not retrieve grades for '%s'.", cname, exc_info=True)
+            notify_error(exc, stage=f"Fetching Grades ({cname})", dry_run=dry_run)
 
     log.info("Found %d new grade(s).", len(results))
     return results
@@ -654,6 +655,63 @@ def build_grade_message(grade: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
+# ---------------------------------------------------------------------------
+# Error alerts (sent to TEST_CHAT_ID)
+# ---------------------------------------------------------------------------
+
+
+def _classify_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.ReadTimeout,
+        ),
+    ):
+        return "⏱️", "سيرفر الجامعة بطيء أو واقع (Timeout)"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "🌐", "فشل الاتصال بسيرفر الجامعة (Connection Error)"
+    if isinstance(exc, requests.exceptions.HTTPError):
+        status = exc.response.status_code if exc.response is not None else "Unknown"
+        return "🚫", f"سيرفر الجامعة رد بخطأ HTTP ({status})"
+    if isinstance(exc, RuntimeError):
+        return "⚠️", "خطأ في تسجيل الدخول أو قراءة بيانات Moodle"
+    return "💥", f"خطأ غير متوقع ({type(exc).__name__})"
+
+
+def build_error_message(exc: Exception, stage: str = "General") -> str:
+    e        = html.escape
+    icon, reason = _classify_error(exc)
+    now_str  = datetime.now(tz=CAIRO_TZ).strftime("%A, %d %b %Y  %I:%M %p")
+    details  = str(exc).strip() or type(exc).__name__
+    if len(details) > 500:
+        details = details[:497] + "..."
+
+    parts = [
+        f"{icon} <b>BOT ERROR ALERT</b>",
+        _DIVIDER,
+        f"<b>Status</b>   {e(reason)}",
+        f"<b>Stage</b>    {e(stage)}",
+        f"<b>Time</b>     {e(now_str)}",
+        f"<b>Error</b>    <code>{e(type(exc).__name__)}</code>",
+        "",
+        f"<b>Details:</b>\n<code>{e(details)}</code>",
+        _DIVIDER,
+    ]
+    return "\n".join(parts)
+
+
+def notify_error(exc: Exception, stage: str = "General", dry_run: bool = False) -> None:
+    if not dry_run and (not TELEGRAM_TOKEN or not TEST_CHAT_ID):
+        log.warning(
+            "Cannot send error alert to Telegram: TELEGRAM_TOKEN or TEST_CHAT_ID is missing."
+        )
+        return
+    msg = build_error_message(exc, stage=stage)
+    send_message(msg, target_chat_id=TEST_CHAT_ID, dry_run=dry_run)
+
+
 def send_sample_previews(target_chat_id: str, dry_run: bool) -> None:
     now = datetime.now(tz=CAIRO_TZ)
     fmt = "%A, %d %b %Y  %I:%M %p"
@@ -742,7 +800,9 @@ def main() -> None:
 
     missing = [name for name, val in required if not val]
     if missing:
-        log.error("Missing required environment variable(s): %s", ", ".join(missing))
+        err_msg = f"Missing required environment variable(s): {', '.join(missing)}"
+        log.error(err_msg)
+        notify_error(RuntimeError(err_msg), stage="Configuration", dry_run=dry_run)
         sys.exit(1)
 
     skip_state_save = dry_run or test_channel
@@ -755,51 +815,66 @@ def main() -> None:
             preview_samples,
         )
 
-    if preview_samples:
-        send_sample_previews(target_chat_id=target_chat_id, dry_run=dry_run)
-        log.info("Sample previews completed.")
-        return
+    stage = "Initialization"
+    try:
+        if preview_samples:
+            stage = "Sample Previews"
+            send_sample_previews(target_chat_id=target_chat_id, dry_run=dry_run)
+            log.info("Sample previews completed.")
+            return
 
-    sent_events    = load_ids(EVENTS_FILE)
-    sent_grades    = load_ids(GRADES_FILE)
-    sent_reminders = load_ids(REMINDERS_FILE)
+        stage = "Loading State"
+        sent_events    = load_ids(EVENTS_FILE)
+        sent_grades    = load_ids(GRADES_FILE)
+        sent_reminders = load_ids(REMINDERS_FILE)
 
-    session = build_session()
-    dashboard_html, sesskey = authenticate(session)
+        stage = "Authentication"
+        session = build_session()
+        dashboard_html, sesskey = authenticate(session)
 
-    all_events = fetch_all_moodle_events(session, sesskey, dashboard_html)
-    new_events = filter_new_events(all_events, sent_events)
+        stage = "Fetching Events"
+        all_events = fetch_all_moodle_events(session, sesskey, dashboard_html)
+        new_events = filter_new_events(all_events, sent_events)
 
-    sent_new_ids: set[str] = set()
-    for ev in new_events:
-        if send_message(build_event_message(ev), target_chat_id=target_chat_id, dry_run=dry_run):
-            sent_events.append(ev["id"])
-            sent_new_ids.add(ev["id"])
+        stage = "Sending Events"
+        sent_new_ids: set[str] = set()
+        for ev in new_events:
+            if send_message(build_event_message(ev), target_chat_id=target_chat_id, dry_run=dry_run):
+                sent_events.append(ev["id"])
+                sent_new_ids.add(ev["id"])
 
-    first_reminders, final_reminders = filter_reminder_events(
-        all_events, sent_reminders, sent_new_ids
-    )
+        stage = "Sending Reminders"
+        first_reminders, final_reminders = filter_reminder_events(
+            all_events, sent_reminders, sent_new_ids
+        )
 
-    for ev in first_reminders:
-        if send_message(build_reminder_message(ev), target_chat_id=target_chat_id, dry_run=dry_run):
-            sent_reminders.append(ev["reminder_key"])
+        for ev in first_reminders:
+            if send_message(build_reminder_message(ev), target_chat_id=target_chat_id, dry_run=dry_run):
+                sent_reminders.append(ev["reminder_key"])
 
-    for ev in final_reminders:
-        if send_message(build_final_reminder_message(ev), target_chat_id=target_chat_id, dry_run=dry_run):
-            sent_reminders.append(ev["reminder_key"])
+        for ev in final_reminders:
+            if send_message(build_final_reminder_message(ev), target_chat_id=target_chat_id, dry_run=dry_run):
+                sent_reminders.append(ev["reminder_key"])
 
-    new_grades = fetch_grades(session, dashboard_html, sent_grades)
-    for grade in new_grades:
-        if send_message(build_grade_message(grade), target_chat_id=target_chat_id, dry_run=dry_run):
-            sent_grades.append(grade["id"])
+        stage = "Fetching Grades"
+        new_grades = fetch_grades(session, dashboard_html, sent_grades, dry_run=dry_run)
+        for grade in new_grades:
+            if send_message(build_grade_message(grade), target_chat_id=target_chat_id, dry_run=dry_run):
+                sent_grades.append(grade["id"])
 
-    if skip_state_save:
-        log.info("Run completed without modifying state files.")
-    else:
-        save_ids(EVENTS_FILE, sent_events)
-        save_ids(GRADES_FILE, sent_grades)
-        save_ids(REMINDERS_FILE, sent_reminders)
-        log.info("Run completed successfully.")
+        if skip_state_save:
+            log.info("Run completed without modifying state files.")
+        else:
+            stage = "Saving State"
+            save_ids(EVENTS_FILE, sent_events)
+            save_ids(GRADES_FILE, sent_grades)
+            save_ids(REMINDERS_FILE, sent_reminders)
+            log.info("Run completed successfully.")
+
+    except Exception as exc:
+        log.exception("Unhandled error during stage '%s'.", stage)
+        notify_error(exc, stage=stage, dry_run=dry_run)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
