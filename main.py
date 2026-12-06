@@ -23,6 +23,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 import requests
@@ -51,6 +52,7 @@ UNI_PASS: str             = os.getenv("UNI_PASS", "")
 ENV_DRY_RUN: bool         = _env_flag("DRY_RUN")
 ENV_TEST_CHANNEL: bool    = _env_flag("TEST_CHANNEL")
 ENV_PREVIEW_SAMPLES: bool = _env_flag("PREVIEW_SAMPLES")
+ENV_SEED: bool            = _env_flag("SEED")
 
 MOODLE_BASE_URL      = "https://elearning-01.mti.edu.eg"
 EVENTS_FILE          = BASE_DIR / "sent_events.json"
@@ -61,6 +63,11 @@ MAX_PERSISTED_IDS    = 500
 REQUEST_TIMEOUT      = 25  # seconds
 REMINDER_HOURS       = 6   # first reminder before the deadline
 FINAL_REMINDER_HOURS = 1   # final reminder before the deadline
+
+# Only these courses get their "Activities" page scanned (assignments posted inside the course).
+# Every other course keeps using the calendar only, exactly as before.
+COURSE_SCAN_KEYWORDS = ("linear algebra",)
+COURSE_SCAN_IDS      = {"46126"}
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -102,12 +109,33 @@ def resolve_instructor(course: str) -> str:
 
 
 def load_ids(path: Path) -> list[str]:
+    """Load a state file. A missing file is a first run; a broken file stops the run.
+
+    Silently treating a broken file as empty would make the bot re-send every
+    event it has ever sent, so a real parse error raises instead.
+    """
     try:
-        with path.open("r", encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-            return data if isinstance(data, list) else []
-    except (FileNotFoundError, json.JSONDecodeError):
+        raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return []
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as first_err:
+        # Tolerate a trailing comma left behind by a manual edit: ["a", "b",]
+        repaired = re.sub(r",\s*([\]}])", r"\1", raw)
+        try:
+            data = json.loads(repaired)
+            log.warning("%s had a trailing comma; parsed it anyway.", path.name)
+        except json.JSONDecodeError:
+            raise RuntimeError(
+                f"{path.name} is not valid JSON ({first_err}). "
+                "Fix the file; the run was stopped so old items are not re-sent."
+            ) from first_err
+
+    if not isinstance(data, list):
+        raise RuntimeError(f"{path.name} must contain a JSON list.")
+    return data
 
 
 def save_ids(path: Path, ids: list[str]) -> None:
@@ -269,6 +297,10 @@ def fetch_all_moodle_events(
 
         link   = ev.get("url") or f"{MOODLE_BASE_URL}/my/"
         course = (ev.get("course", {}).get("fullname") or "Unknown Course").strip()
+        course_id = str((ev.get("course") or {}).get("id") or "")
+
+        m_cm    = re.search(r"/mod/[a-z_]+/view\.php\?id=(\d+)", link)
+        aliases = [f"cm{m_cm.group(1)}"] if m_cm else []
 
         raw_desc    = ev.get("description") or ""
         description = (
@@ -282,7 +314,9 @@ def fetch_all_moodle_events(
         )
 
         clean_title = title.replace(" is due", "").strip()
-        storage_key = clean_title or event_id or f"{title}_{deadline}"
+        base_key    = clean_title or event_id or f"{title}_{deadline}"
+        code        = (m_cm.group(1) if m_cm else "") or event_id
+        storage_key = f"{base_key} #{code}" if code else base_key
 
         results.append({
             "id":          storage_key,
@@ -293,12 +327,24 @@ def fetch_all_moodle_events(
             "link":        link,
             "course":      course,
             "description": description,
+            "course_id":   course_id,
+            "aliases":     aliases,
+            "legacy_id":   base_key,
         })
 
     log.info("Verified %d calendar event(s) against dashboard.", len(results))
     return results
 
 
+def _remember_event(sent_events: list[str], ev: dict[str, Any]) -> None:
+    """Record an event as sent (by its id only, same format as before)."""
+    if ev["id"] not in sent_events:
+        sent_events.append(ev["id"])
+
+
+# An event counts as already sent if its coded key ("<name> #<code>"), its calendar id, or its
+# plain name (the format older versions saved) is in the state file. New events are saved with
+# the coded key, so only names that were already in the file before can ever be treated as duplicates.
 def filter_new_events(
     all_events: list[dict[str, Any]],
     sent_ids: list[str],
@@ -306,7 +352,10 @@ def filter_new_events(
     seen = set(sent_ids)
     new = [
         ev for ev in all_events
-        if ev["id"] not in seen and (not ev.get("raw_id") or ev["raw_id"] not in seen)
+        if not any(
+            key and key in seen
+            for key in (ev["id"], ev.get("raw_id"), ev.get("legacy_id"))
+        )
     ]
     log.info("Found %d new event(s).", len(new))
     return new
@@ -337,9 +386,16 @@ def filter_reminder_events(
         first_key = f"{ev['id']}_{REMINDER_HOURS}h"
         old_final_key = f"{raw_id}_final" if raw_id else ""
         old_first_key = f"{raw_id}_{REMINDER_HOURS}h" if raw_id else ""
+        legacy        = ev.get("legacy_id") or ""
+        legacy_final  = f"{legacy}_final" if legacy else ""
+        legacy_first  = f"{legacy}_{REMINDER_HOURS}h" if legacy else ""
 
         if ts <= final_cutoff_ts:
-            if final_key not in already_reminded and old_final_key not in already_reminded:
+            if (
+                final_key not in already_reminded
+                and old_final_key not in already_reminded
+                and legacy_final not in already_reminded
+            ):
                 final_reminders.append({**ev, "reminder_key": final_key})
         else:
             if (
@@ -347,6 +403,8 @@ def filter_reminder_events(
                 and ev["id"] not in already_reminded
                 and old_first_key not in already_reminded
                 and raw_id not in already_reminded
+                and legacy_first not in already_reminded
+                and legacy not in already_reminded
             ):
                 first_reminders.append({**ev, "reminder_key": first_key})
 
@@ -356,6 +414,216 @@ def filter_reminder_events(
         len(final_reminders),
     )
     return first_reminders, final_reminders
+
+
+# ---------------------------------------------------------------------------
+# Course "Activities" scraping
+# Some instructors post assignments inside the course without a calendar event,
+# so the calendar alone misses them.
+# ---------------------------------------------------------------------------
+
+_DATE_RE = re.compile(
+    r"(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{4}))?,?\s+(\d{1,2}):(\d{2})\s*([AaPp][Mm])?"
+)
+
+
+def parse_moodle_datetime(text: str) -> int | None:
+    """Parse '... 17 October[ 2026], 11:59 PM' (or a raw unix timestamp) to a unix timestamp."""
+    text = (text or "").strip()
+    if not text or text in ("-", "\u2014", "\u2013"):
+        return None
+    if text.isdigit() and len(text) >= 9:
+        return int(text)
+
+    m = _DATE_RE.search(text)
+    if not m:
+        return None
+    day, mon, year, hour, minute, ampm = m.groups()
+    try:
+        month = datetime.strptime(mon[:3].title(), "%b").month
+        hour_i = int(hour)
+        if ampm:
+            hour_i = hour_i % 12 + (12 if ampm.lower() == "pm" else 0)
+        now = datetime.now(tz=CAIRO_TZ)
+        if year:
+            dt = datetime(int(year), month, int(day), hour_i, int(minute), tzinfo=CAIRO_TZ)
+        else:
+            # Moodle's overview table omits the year: pick the nearest sensible one.
+            dt = datetime(now.year, month, int(day), hour_i, int(minute), tzinfo=CAIRO_TZ)
+            if dt < now - timedelta(days=180):
+                dt = dt.replace(year=now.year + 1)
+        return int(dt.timestamp())
+    except ValueError:
+        return None
+
+
+def _visible_text(tag) -> str:
+    for hidden in tag.select(".accesshide, .sr-only, .visually-hidden"):
+        hidden.extract()
+    return tag.get_text(" ", strip=True)
+
+
+def _make_course_event(
+    cid: str, course: str, cmid: str, name: str, link: str, ts: int | None
+) -> dict[str, Any]:
+    deadline = (
+        datetime.fromtimestamp(ts, tz=CAIRO_TZ).strftime("%A, %d %b %Y  %I:%M %p")
+        if ts else "No due date"
+    )
+    clean_name = name.replace(" is due", "").strip() or f"{course}_{cmid}"
+    return {
+        "id":          f"{clean_name} #{cmid}",
+        "raw_id":      "",
+        "title":       name,
+        "deadline":    deadline,
+        "timesort":    ts,
+        "link":        link,
+        "course":      course,
+        "description": "",
+        "course_id":   cid,
+        "aliases":     [f"cm{cmid}"],
+        "legacy_id":   clean_name,
+    }
+
+
+def _parse_overview_assignments(page_html: str, cid: str, course: str) -> list[dict[str, Any]]:
+    """Strategy A: course/overview.php -> 'Assignments' table (data-mdl-overview-* attributes)."""
+    soup = BeautifulSoup(page_html, "html.parser")
+    items: list[dict[str, Any]] = []
+
+    for row in soup.select("tr[data-mdl-overview-cmid]"):
+        link_el = row.select_one("a[href*='/mod/assign/view.php']")
+        if not link_el:
+            continue
+        cmid = str(row.get("data-mdl-overview-cmid") or "").strip()
+        if not cmid:
+            continue
+
+        name_td = row.select_one("[data-mdl-overview-item='name']")
+        name = (name_td.get("data-mdl-overview-value") if name_td else "") or _visible_text(link_el)
+        name = str(name).strip()
+        if not name:
+            continue
+
+        due_td = row.select_one("[data-mdl-overview-item='duedate']")
+        raw_due = ""
+        if due_td:
+            raw_due = due_td.get("data-mdl-overview-value") or due_td.get_text(" ", strip=True)
+        ts = parse_moodle_datetime(str(raw_due))
+
+        link = urljoin(MOODLE_BASE_URL + "/", link_el.get("href", ""))
+        items.append(_make_course_event(cid, course, cmid, name, link, ts))
+    return items
+
+
+def _parse_course_page_assignments(page_html: str, cid: str, course: str) -> list[dict[str, Any]]:
+    """Strategy B (fallback): course/view.php -> assignment links + 'Due:' activity dates."""
+    soup = BeautifulSoup(page_html, "html.parser")
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for a in soup.select("a[href*='/mod/assign/view.php']"):
+        m = re.search(r"[?&]id=(\d+)", a.get("href", ""))
+        if not m or m.group(1) in seen:
+            continue
+        name = _visible_text(a)
+        if not name:
+            continue
+        cmid = m.group(1)
+        seen.add(cmid)
+
+        ts = None
+        box = a.find_parent("li", class_="activity") or a.find_parent(attrs={"data-for": "cmitem"})
+        dates_el = box.select_one("[data-region='activity-dates']") if box else None
+        if dates_el:
+            due = re.search(r"Due:\s*(.+)", dates_el.get_text(" ", strip=True))
+            if due:
+                ts = parse_moodle_datetime(due.group(1))
+
+        link = urljoin(MOODLE_BASE_URL + "/", a.get("href", ""))
+        items.append(_make_course_event(cid, course, cmid, name, link, ts))
+    return items
+
+
+def fetch_course_assignments(
+    session: requests.Session,
+    dashboard_html: str,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Return upcoming / undated assignments found inside each enrolled course."""
+    soup = BeautifulSoup(dashboard_html, "html.parser")
+    courses: dict[str, str] = {}
+    for a in soup.select("a[href*='course/view.php?id=']"):
+        m = re.search(r"id=(\d+)", a.get("href", ""))
+        name = a.get_text(" ", strip=True)
+        if m and name:
+            courses.setdefault(m.group(1), name)
+
+    now_ts = int(datetime.now(tz=CAIRO_TZ).timestamp())
+    results: list[dict[str, Any]] = []
+
+    scanned = 0
+    for cid, cname in courses.items():
+        if cid not in COURSE_SCAN_IDS and not any(k in cname.lower() for k in COURSE_SCAN_KEYWORDS):
+            continue
+        scanned += 1
+        try:
+            items: list[dict[str, Any]] = []
+            source = "overview"
+
+            r = session.get(f"{MOODLE_BASE_URL}/course/overview.php?id={cid}", timeout=REQUEST_TIMEOUT)
+            if r.status_code == 200:
+                h1 = BeautifulSoup(r.text, "html.parser").select_one("h1")
+                course_name = h1.get_text(" ", strip=True) if h1 else cname
+                items = _parse_overview_assignments(r.text, cid, course_name or cname)
+
+            if not items:
+                source = "course page"
+                r2 = session.get(f"{MOODLE_BASE_URL}/course/view.php?id={cid}", timeout=REQUEST_TIMEOUT)
+                r2.raise_for_status()
+                h1 = BeautifulSoup(r2.text, "html.parser").select_one("h1")
+                course_name = h1.get_text(" ", strip=True) if h1 else cname
+                items = _parse_course_page_assignments(r2.text, cid, course_name or cname)
+
+            upcoming = [ev for ev in items if not ev["timesort"] or ev["timesort"] > now_ts]
+            log.info(
+                "Course %s (%s): %d assignment(s) via %s, %d upcoming/undated.",
+                cid, cname, len(items), source, len(upcoming),
+            )
+            results.extend(upcoming)
+        except Exception as exc:
+            log.warning("Could not read activities for '%s'.", cname, exc_info=True)
+            notify_error(exc, stage=f"Fetching Course Activities ({cname})", dry_run=dry_run)
+
+    if not scanned:
+        log.warning("No course matched COURSE_SCAN_KEYWORDS / COURSE_SCAN_IDS; skipped course scan.")
+    return results
+
+
+def merge_events(
+    calendar_events: list[dict[str, Any]],
+    course_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Calendar events win; course items are added only if the calendar doesn't already have them."""
+    seen_ids: set[str] = set()
+    seen_cm: set[str] = set()
+    seen_names: set[tuple[str, str]] = set()
+    for ev in calendar_events:
+        seen_ids.add(ev["id"])
+        seen_cm.update(ev.get("aliases", []))
+        seen_names.add((ev.get("course_id", ""), (ev.get("legacy_id") or ev["id"]).lower()))
+
+    merged = list(calendar_events)
+    added = 0
+    for ev in course_events:
+        same_name = (ev.get("course_id", ""), (ev.get("legacy_id") or ev["id"]).lower()) in seen_names
+        if ev["id"] in seen_ids or any(a in seen_cm for a in ev.get("aliases", [])) or same_name:
+            continue
+        merged.append(ev)
+        added += 1
+
+    log.info("Added %d assignment(s) found only inside courses.", added)
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -777,6 +1045,12 @@ def parse_args() -> argparse.Namespace:
         default=ENV_PREVIEW_SAMPLES,
         help="Send sample preview messages to TEST_CHAT_ID without saving state files.",
     )
+    parser.add_argument(
+        "--seed",
+        action="store_true",
+        default=ENV_SEED,
+        help="Mark all currently visible events as already sent, without sending messages.",
+    )
     return parser.parse_args()
 
 
@@ -784,6 +1058,7 @@ def main() -> None:
     args = parse_args()
     dry_run: bool         = args.dry_run
     preview_samples: bool = args.preview_samples
+    seed: bool            = args.seed
     test_channel: bool    = args.test_channel or preview_samples
 
     target_chat_id = TEST_CHAT_ID if test_channel else CHAT_ID
@@ -824,7 +1099,7 @@ def main() -> None:
             return
 
         stage = "Loading State"
-        sent_events    = load_ids(EVENTS_FILE)
+        sent_events    = [k for k in load_ids(EVENTS_FILE) if not re.fullmatch(r"cm\d+", str(k))]
         sent_grades    = load_ids(GRADES_FILE)
         sent_reminders = load_ids(REMINDERS_FILE)
 
@@ -833,14 +1108,30 @@ def main() -> None:
         dashboard_html, sesskey = authenticate(session)
 
         stage = "Fetching Events"
-        all_events = fetch_all_moodle_events(session, sesskey, dashboard_html)
+        calendar_events = fetch_all_moodle_events(session, sesskey, dashboard_html)
+
+        stage = "Fetching Course Activities"
+        course_events = fetch_course_assignments(session, dashboard_html, dry_run=dry_run)
+        all_events = merge_events(calendar_events, course_events)
+
+        if seed:
+            stage = "Seeding State"
+            for ev in all_events:
+                _remember_event(sent_events, ev)
+            if skip_state_save:
+                log.info("Seed run: %d event(s) found; nothing saved (dry/test mode).", len(all_events))
+            else:
+                save_ids(EVENTS_FILE, sent_events)
+                log.info("Seeded %d event(s) into sent_events.json without sending messages.", len(all_events))
+            return
+
         new_events = filter_new_events(all_events, sent_events)
 
         stage = "Sending Events"
         sent_new_ids: set[str] = set()
         for ev in new_events:
             if send_message(build_event_message(ev), target_chat_id=target_chat_id, dry_run=dry_run):
-                sent_events.append(ev["id"])
+                _remember_event(sent_events, ev)
                 sent_new_ids.add(ev["id"])
 
         stage = "Sending Reminders"
